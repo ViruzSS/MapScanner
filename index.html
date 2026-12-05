@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <title>Интерактивная карта сканера</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #121212; overflow: hidden; color: #fff; font-family: system-ui, sans-serif; }
+    #ui {
+      position: fixed; top: 12px; left: 12px;
+      background: rgba(18, 18, 18, 0.88); border: 1px solid #333;
+      padding: 10px 14px; border-radius: 8px; z-index: 10; font-size: 14px;
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .ui-controls {
+      display: flex; align-items: center; gap: 10px; font-size: 12px; color: #ccc; flex-wrap: wrap;
+    }
+    .ui-controls button {
+      background: #2a2a2a; color: #fff; border: 1px solid #444; border-radius: 5px;
+      padding: 4px 8px; cursor: pointer; font-size: 12px;
+    }
+    .ui-controls button:hover { background: #3a3a3a; }
+    .ui-controls label { display: flex; align-items: center; gap: 4px; cursor: pointer; }
+    #hotspots {
+      position: fixed; top: 12px; right: 12px; width: 260px; max-height: 85vh;
+      overflow-y: auto; background: rgba(18, 18, 18, 0.9); border: 1px solid #333;
+      border-radius: 8px; padding: 12px; z-index: 10;
+    }
+    #hotspots h3 { margin: 0 0 10px; font-size: 15px; border-bottom: 1px solid #333; padding-bottom: 6px; }
+    .hotspot-item {
+      padding: 8px 10px; margin-bottom: 6px; border-radius: 6px;
+      background: #1e1e1e; cursor: pointer; font-size: 13px;
+      border-left: 4px solid #ff3b30; transition: background 0.15s;
+    }
+    .hotspot-item.yellow-only { border-left-color: #ffcc00; }
+    .hotspot-item:hover { background: #2c2c2c; }
+    .hotspot-meta { color: #aaa; font-size: 11px; margin-top: 3px; }
+    canvas { display: block; cursor: grab; }
+    canvas:active { cursor: grabbing; }
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <div><b>Карта сервера</b> | Секторов: <span id="count">0</span></div>
+    <small style="color:#aaa">Колёсико — зум, ЛКМ — двигать карту</small>
+    <div class="ui-controls">
+      <button id="fit-btn" type="button">По центру</button>
+      <label><input type="checkbox" id="trim-toggle" checked> Стык без нахлёста</label>
+      <label><input type="checkbox" id="grid-toggle" checked> Сетка секторов</label>
+    </div>
+  </div>
+
+  <div id="hotspots">
+    <h3>🚨 Горячие точки (<span id="hot-count">0</span>)</h3>
+    <div id="hot-list"><small style="color:#888">Угроз пока не обнаружено</small></div>
+  </div>
+
+  <canvas id="map"></canvas>
+
+  <script>
+    const canvas = document.getElementById("map");
+    const ctx = canvas.getContext("2d");
+    const gridToggle = document.getElementById("grid-toggle");
+    const trimToggle = document.getElementById("trim-toggle");
+
+    function resize() {
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight;
+    }
+    window.addEventListener("resize", resize);
+    resize();
+
+    let offsetX = 60, offsetY = 80, scale = 0.28;
+    let hasAutoFitted = false;
+    let isDragging = false, startX = 0, startY = 0;
+    const tileCache = {};
+    let mapData = {};
+
+    function getTileRect(tile) {
+      const w = tile.w || 1565;
+      const h = tile.h || 670;
+      const px = typeof tile.px === "number" ? tile.px : (tile.x || 0) * 15;
+      const py = typeof tile.py === "number" ? tile.py : (tile.y || 0) * 15;
+      return { px, py, w, h };
+    }
+
+    function buildPosIndex() {
+      const byPos = {};
+      for (const t of Object.values(mapData)) {
+        if (typeof t.row === "number" && typeof t.col === "number") {
+          byPos[`${t.row}_${t.col}`] = t;
+        }
+      }
+      return byPos;
+    }
+
+    function getDrawRect(tile, byPos) {
+      const { px, py, w, h } = getTileRect(tile);
+      let x0 = px, x1 = px + w;
+      let y0 = py, y1 = py + h;
+
+      if (trimToggle.checked && typeof tile.row === "number" && typeof tile.col === "number") {
+        const leftNb = byPos[`${tile.row}_${tile.col - 1}`];
+        if (leftNb) {
+          const l = getTileRect(leftNb);
+          if (l.px < px && l.px + l.w > px) {
+            x0 = Math.max(x0, Math.round((l.px + l.w + px) / 2));
+          }
+        }
+        const rightNb = byPos[`${tile.row}_${tile.col + 1}`];
+        if (rightNb) {
+          const r = getTileRect(rightNb);
+          if (r.px > px && px + w > r.px) {
+            x1 = Math.min(x1, Math.round((px + w + r.px) / 2));
+          }
+        }
+        const topNb = byPos[`${tile.row - 1}_${tile.col}`];
+        if (topNb) {
+          const tp = getTileRect(topNb);
+          if (tp.py < py && tp.py + tp.h > py) {
+            y0 = Math.max(y0, Math.round((tp.py + tp.h + py) / 2));
+          }
+        }
+        const botNb = byPos[`${tile.row + 1}_${tile.col}`];
+        if (botNb) {
+          const b = getTileRect(botNb);
+          if (b.py > py && py + h > b.py) {
+            y1 = Math.min(y1, Math.round((py + h + b.py) / 2));
+          }
+        }
+      }
+
+      const dw = Math.max(1, x1 - x0);
+      const dh = Math.max(1, y1 - y0);
+      return { sx: x0 - px, sy: y0 - py, dx: x0, dy: y0, dw, dh };
+    }
+
+    function getTileLabel(tile, key) {
+      if (tile.label) return tile.label;
+      if (typeof tile.x === "number" && typeof tile.y === "number") return `X:${tile.x} Y:${tile.y}`;
+      return key;
+    }
+
+    function fitToMap() {
+      const tiles = Object.values(mapData);
+      if (tiles.length === 0) return;
+
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const t of tiles) {
+        const { px, py, w, h } = getTileRect(t);
+        minX = Math.min(minX, px);
+        minY = Math.min(minY, py);
+        maxX = Math.max(maxX, px + w);
+        maxY = Math.max(maxY, py + h);
+      }
+
+      const spanW = Math.max(1, maxX - minX);
+      const spanH = Math.max(1, maxY - minY);
+      const pad = 80;
+      scale = Math.min(
+        (canvas.width - pad * 2) / spanW,
+        (canvas.height - pad * 2) / spanH,
+        1.0
+      );
+      scale = Math.max(0.05, scale);
+      offsetX = canvas.width / 2 - ((minX + maxX) / 2) * scale;
+      offsetY = canvas.height / 2 - ((minY + maxY) / 2) * scale;
+    }
+
+    document.getElementById("fit-btn").addEventListener("click", fitToMap);
+
+    function focusSector(key) {
+      const tile = mapData[key];
+      if (!tile) return;
+      const byPos = buildPosIndex();
+      const { dx, dy, dw, dh } = getDrawRect(tile, byPos);
+      const targetX = dx + dw / 2;
+      const targetY = dy + dh / 2;
+      scale = Math.max(scale, 0.55);
+      offsetX = canvas.width / 2 - targetX * scale;
+      offsetY = canvas.height / 2 - targetY * scale;
+    }
+
+    function updateHotspotsPanel() {
+      const listEl = document.getElementById("hot-list");
+      const countEl = document.getElementById("hot-count");
+      const now = Math.floor(Date.now() / 1000);
+
+      const active = Object.entries(mapData)
+        .filter(([, t]) => (t.red_enemies || 0) > 0 || (t.yellow_enemies || 0) > 0)
+        .sort((a, b) => b[1].updated_at - a[1].updated_at);
+
+      countEl.textContent = active.length;
+
+      if (active.length === 0) {
+        listEl.innerHTML = '<small style="color:#888">Угроз пока не обнаружено</small>';
+        return;
+      }
+
+      listEl.innerHTML = "";
+      active.forEach(([key, t]) => {
+        const red = t.red_enemies || 0;
+        const yellow = t.yellow_enemies || 0;
+        const ageMin = Math.floor((now - t.updated_at) / 60);
+
+        const div = document.createElement("div");
+        div.className = "hotspot-item" + (red === 0 ? " yellow-only" : "");
+
+        const title = document.createElement("div");
+        const b = document.createElement("b");
+        b.textContent = getTileLabel(t, key);
+        title.appendChild(b);
+        title.appendChild(document.createTextNode(
+          ` — ${red ? `🔴 ${red} ` : ""}${yellow ? `🟡 ${yellow}` : ""}`
+        ));
+
+        const meta = document.createElement("div");
+        meta.className = "hotspot-meta";
+        meta.textContent = `Обновлено ${ageMin} мин. назад`;
+
+        div.appendChild(title);
+        div.appendChild(meta);
+        div.onclick = () => focusSector(key);
+        listEl.appendChild(div);
+      });
+    }
+
+    async function fetchMap() {
+      try {
+        const res = await fetch("map_data.json?t=" + Date.now());
+        if (!res.ok) return;
+        mapData = await res.json();
+        const keys = Object.keys(mapData);
+        document.getElementById("count").textContent = keys.length;
+        updateHotspotsPanel();
+        if (!hasAutoFitted && keys.length > 0) {
+          fitToMap();
+          hasAutoFitted = true;
+        }
+      } catch (e) {}
+    }
+
+    function renderLoop() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.save();
+      ctx.translate(offsetX, offsetY);
+      ctx.scale(scale, scale);
+
+      const now = Math.floor(Date.now() / 1000);
+      const pulse = 0.675 + 0.325 * Math.sin(Date.now() / 220);
+      const showGrid = gridToggle.checked;
+      const byPos = buildPosIndex();
+
+      const entries = Object.entries(mapData).sort((a, b) => a[1].updated_at - b[1].updated_at);
+
+      // Проход 1: рисуем выровненные тайлы стык-в-стык без нахлёста
+      for (const [key, tile] of entries) {
+        const { sx, sy, dx, dy, dw, dh } = getDrawRect(tile, byPos);
+        if (!tileCache[key] || tileCache[key].ts !== tile.updated_at) {
+          const img = new Image();
+          img.src = tile.file + "?t=" + tile.updated_at;
+          tileCache[key] = { img, ts: tile.updated_at };
+        }
+        const cached = tileCache[key];
+        if (cached.img.complete && cached.img.naturalWidth > 0) {
+          ctx.drawImage(cached.img, sx, sy, dw, dh, dx, dy, dw, dh);
+        }
+      }
+
+      // Проход 2: рамки и подписи поверх мозаики
+      for (const [key, tile] of entries) {
+        const { dx, dy, dw, dh } = getDrawRect(tile, byPos);
+        const red = tile.red_enemies || 0;
+        const yellow = tile.yellow_enemies || 0;
+        const hasThreat = red > 0 || yellow > 0;
+        if (!showGrid && !hasThreat) continue;
+
+        const ageMin = Math.floor((now - tile.updated_at) / 60);
+        if (red > 0) {
+          ctx.strokeStyle = `rgba(255, 50, 50, ${pulse})`;
+          ctx.lineWidth = Math.max(6, 3 / scale);
+        } else if (yellow > 0) {
+          ctx.strokeStyle = `rgba(255, 204, 0, ${pulse})`;
+          ctx.lineWidth = Math.max(6, 3 / scale);
+        } else {
+          ctx.strokeStyle = ageMin > 30 ? "rgba(180, 80, 80, 0.35)" : "rgba(60, 255, 100, 0.22)";
+          ctx.lineWidth = 2;
+        }
+        ctx.strokeRect(dx, dy, dw, dh);
+
+        let label = `${getTileLabel(tile, key)} (${ageMin}м)`;
+        if (red > 0) label += ` 🔴${red}`;
+        if (yellow > 0) label += ` 🟡${yellow}`;
+
+        const fontSize = Math.round(Math.max(16, Math.min(34, 14 / scale)));
+        ctx.font = `bold ${fontSize}px sans-serif`;
+        const textW = ctx.measureText(label).width;
+        const padX = Math.round(fontSize * 0.45);
+        const boxH = Math.round(fontSize * 1.45);
+
+        ctx.fillStyle = "rgba(0,0,0,0.72)";
+        ctx.fillRect(dx + 4, dy + 4, textW + padX * 2, boxH);
+        ctx.fillStyle = "#fff";
+        ctx.fillText(label, dx + 4 + padX, dy + 4 + Math.round(fontSize * 1.08));
+      }
+
+      ctx.restore();
+      requestAnimationFrame(renderLoop);
+    }
+
+    canvas.addEventListener("mousedown", e => {
+      isDragging = true;
+      startX = e.clientX - offsetX;
+      startY = e.clientY - offsetY;
+    });
+    window.addEventListener("mouseup", () => isDragging = false);
+    window.addEventListener("mousemove", e => {
+      if (!isDragging) return;
+      offsetX = e.clientX - startX;
+      offsetY = e.clientY - startY;
+    });
+    canvas.addEventListener("wheel", e => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.12 : 0.89;
+      const nextScale = Math.max(0.03, Math.min(3.0, scale * factor));
+      const worldX = (e.clientX - offsetX) / scale;
+      const worldY = (e.clientY - offsetY) / scale;
+      scale = nextScale;
+      offsetX = e.clientX - worldX * scale;
+      offsetY = e.clientY - worldY * scale;
+    }, { passive: false });
+
+    setInterval(fetchMap, 3000);
+    fetchMap();
+    requestAnimationFrame(renderLoop);
+  </script>
+</body>
+</html>
